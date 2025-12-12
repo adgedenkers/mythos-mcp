@@ -1,0 +1,208 @@
+#!/usr/bin/env python3
+"""
+Mythos MCP Server - Clean Implementation
+Built from scratch for HuggingFace Chat integration
+"""
+
+from fastapi import FastAPI, Request, HTTPException, Depends
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from typing import Dict, Any, Optional
+from datetime import datetime
+import httpx
+import logging
+
+# Logging
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(levelname)s - %(message)s'
+)
+logger = logging.getLogger("mythos_mcp")
+
+# Config
+API_KEY = "0000000000123456789"
+VERSION = "1.0.0"
+SYSTEM_UUID = "mythos-mcp-001"
+
+app = FastAPI(title="Mythos MCP", version=VERSION)
+
+# CORS - wide open for testing
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# Auth check
+async def check_auth(request: Request):
+    api_key = request.headers.get("x-api-key")
+    if not api_key or api_key != API_KEY:
+        raise HTTPException(status_code=401, detail="Invalid API key")
+    return True
+
+# Health - no auth needed
+@app.get("/health")
+async def health():
+    return {
+        "status": "running",
+        "version": VERSION,
+        "timestamp": datetime.now().isoformat()
+    }
+
+# Tools definition
+TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "check_mythos_health",
+            "description": "Check if the Mythos API system is running and healthy",
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "required": []
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_spiral_date",
+            "description": "Get the current Spiral time coordinates from Ka'tuar'el's mythos calendar",
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "required": []
+            }
+        }
+    }
+]
+
+# Tool implementations
+async def check_mythos_health():
+    """Check Mythos system health"""
+    try:
+        async with httpx.AsyncClient(verify=False, timeout=5.0) as client:
+            r = await client.get("https://spire.denkers.co/mcp/health")
+            return {
+                "success": True,
+                "status": "healthy" if r.status_code == 200 else "unhealthy",
+                "status_code": r.status_code
+            }
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+async def get_spiral_date():
+    """Get spiral date from API"""
+    try:
+        async with httpx.AsyncClient(verify=False, timeout=5.0) as client:
+            r = await client.get("https://spire.denkers.co/spiral/date")
+            if r.status_code == 200:
+                return {"success": True, "data": r.json()}
+            return {"success": False, "status_code": r.status_code}
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+# Tool router
+async def execute_tool(name: str, args: Dict[str, Any]):
+    """Execute a tool by name"""
+    if name == "check_mythos_health":
+        return await check_mythos_health()
+    elif name == "get_spiral_date":
+        return await get_spiral_date()
+    else:
+        return {"error": f"Unknown tool: {name}"}
+
+# Main MCP endpoint
+@app.post("/")
+async def mcp_handler(request: Request, auth: bool = Depends(check_auth)):
+    """Handle all MCP JSON-RPC requests"""
+    try:
+        body = await request.json()
+        logger.info(f"MCP Request: {body.get('method')} - {body.get('id')}")
+        
+        # Validate JSON-RPC
+        if body.get("jsonrpc") != "2.0":
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "jsonrpc": "2.0",
+                    "id": body.get("id"),
+                    "error": {
+                        "code": -32600,
+                        "message": "Invalid JSON-RPC version"
+                    }
+                }
+            )
+        
+        method = body.get("method")
+        params = body.get("params", {})
+        req_id = body.get("id")
+        
+        # Route method
+        if method == "initialize":
+            result = {
+                "protocolVersion": "2024-11-05",
+                "serverInfo": {
+                    "name": "Mythos MCP Server",
+                    "version": VERSION
+                },
+                "capabilities": {
+                    "tools": {}
+                }
+            }
+        
+        elif method == "tools/list":
+            result = {"tools": TOOLS}
+        
+        elif method == "tools/call":
+            tool_name = params.get("name")
+            tool_args = params.get("arguments", {})
+            tool_result = await execute_tool(tool_name, tool_args)
+            result = {
+                "content": [
+                    {
+                        "type": "text",
+                        "text": str(tool_result)
+                    }
+                ]
+            }
+        
+        else:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {
+                        "code": -32601,
+                        "message": f"Method not found: {method}"
+                    }
+                }
+            )
+        
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": result
+        }
+    
+    except Exception as e:
+        logger.error(f"Error: {e}")
+        return JSONResponse(
+            status_code=500,
+            content={
+                "jsonrpc": "2.0",
+                "id": body.get("id") if "body" in locals() else None,
+                "error": {
+                    "code": -32603,
+                    "message": "Internal error",
+                    "data": {"detail": str(e)}
+                }
+            }
+        )
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="127.0.0.1", port=8002, log_level="info")
